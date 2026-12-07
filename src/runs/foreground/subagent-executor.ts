@@ -102,7 +102,7 @@ import {
 	steerWorkflowRun,
 } from "./workflow-foreground-steering.ts";
 import { stopAsyncRun } from "./async-stop-action.ts";
-import { dismissRecoveredWorkflow } from "./async-dismiss-action.ts";
+import { dismissPlacedRunPane, dismissRecoveredWorkflow, stoppedRun } from "./async-dismiss-action.ts";
 import { inheritedSessionIds } from "../../shared/session-succession.ts";
 import { promotePausedWorkflowIfSettled, reconcileDetachedWorkflowChildCompletion } from "./workflow-detach-reconcile.ts";
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
@@ -113,6 +113,8 @@ import { fallbackResultPayloadPathForSessionRun, resultFilePath, retireResultSna
 import { attachRootChildrenToSteps, createNestedRoute, findNestedControlResult, inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedRunNotActiveMessage, nestedRunScope, resolveNestedAsyncDir, retainNestedLookupRoute, snapshotNestedEventFiles, updateForegroundNestedProjection, writeNestedControlRequest, writeNestedEvent, type NestedParentAddress, type NestedRoute, type NestedRunResolutionScope } from "../shared/nested-events.ts";
 import type { ChildRuntimeConfig } from "../shared/child-runtime-config.ts";
 import { resolveSubagentRunId, type ResolvedSubagentRunId } from "../background/run-id-resolver.ts";
+import { closePlacedRunPanes, openPlacedRunPanes } from "../shared/placed-run-panes.ts";
+import { sessionLeaseConflict } from "../shared/session-lease.ts";
 import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
 import { isStoppableAsyncStatusStep, resolveAsyncStatusChild } from "../shared/child-identity.ts";
 import { inspectSubagentStatus } from "../background/run-status.ts";
@@ -2029,6 +2031,15 @@ function resolveRequestedResumeTarget(params: SubagentParamsLike, deps: Executor
 	return resolveResumeTarget(params, deps.state, { asyncRequireSessionFile: false });
 }
 
+/** The label a revived child keeps: the source child's session name without the agent prefix deriveChildSessionName adds. */
+export function revivedChildLabel(target: { agent?: string; sessionName?: string }): string | undefined {
+	const name = target.sessionName?.trim();
+	if (!name) return undefined;
+	const prefix = target.agent ? `${target.agent}: ` : "";
+	const label = prefix && name.startsWith(prefix) ? name.slice(prefix.length).trim() : name;
+	return label || undefined;
+}
+
 async function resumeAsyncRun(input: {
 	params: SubagentParamsLike;
 	requestCwd: string;
@@ -2364,6 +2375,21 @@ async function resumeAsyncRun(input: {
 	const agentTimeoutMs = input.params.timeoutMs === undefined && input.params.maxRuntimeMs === undefined ? recoveryAgentConfig.defaultTimeoutMs : undefined;
 	const resumeTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(agentTimeoutMs === undefined ? input.params : { ...input.params, timeoutMs: agentTimeoutMs }, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true);
 	if (resumeTimeout.error) return { content: [{ type: "text", text: resumeTimeout.error }], isError: true, details: { mode: "management", results: [] } };
+	// A finished pane-placed child's pane may still be open, its Pi holding the transcript this resume restores; so may
+	// the pane of an earlier resume of it, recorded under that run. Close every open pane of this run or writing this
+	// transcript first, so two Pis never write one session file; refuse while one cannot be closed or the journal is unreadable.
+	// A revival still holding the transcript's lease is live, so its pane must stay open: check the lease before closing
+	// anything. With no pane to close, the new runner's own lease attempt refuses a concurrent revival as before.
+	const paneMatch = { sourceRunId: target.runId, sessionFile: revivalSessionFile };
+	let paneClose: { closed: number; failures: string[] };
+	try {
+		const leaseConflict = openPlacedRunPanes(paneMatch).length ? sessionLeaseConflict(revivalSessionFile) : undefined;
+		if (leaseConflict) return { content: [{ type: "text", text: `Cannot resume run '${target.runId}': ${leaseConflict}` }], isError: true, details: { mode: "management", results: [] } };
+		paneClose = await closePlacedRunPanes(paneMatch);
+	} catch (error) {
+		return { content: [{ type: "text", text: `Cannot resume run '${target.runId}': ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: { mode: "management", results: [] } };
+	}
+	if (paneClose.failures.length) return { content: [{ type: "text", text: `Cannot resume run '${target.runId}': its pane is still open and could not be closed (${paneClose.failures.join("; ")}). Close the pane, then resume again.` }], isError: true, details: { mode: "management", results: [] } };
 	const runId = randomUUID();
 	const topLevelResume = depth === 0 && !inheritedNestedRoute(input.deps) && !input.params.workflowParentRunId;
 	let activeAsyncCapacity: ActiveAsyncCapacityHandle | undefined;
@@ -2402,6 +2428,10 @@ async function resumeAsyncRun(input: {
 		: undefined;
 	const result = await executeAsyncSingle(runId, compactOptional<Parameters<typeof executeAsyncSingle>[1]>({
 		agent: target.agent,
+		// A resume may name a machine; a pane on this machine restores the child's transcript (serializeHerdrPiLaunch).
+		machine: input.params.machine,
+		// Keep the child's name: its session, status row and pane title, instead of an excerpt of the revival prompt.
+		label: input.params.label ?? revivedChildLabel(target),
 		task: buildRevivedAsyncTask(target as Parameters<typeof buildRevivedAsyncTask>[0], effectiveFollowUp),
 		goal: effectiveFollowUp,
 		agentConfig,
@@ -4279,7 +4309,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 	if (requestedMachine) {
 		try {
 			assertRequiredChildExtensionsAdmitted([requiredExtensions], { agent: agentConfig.name, runnerType: agentConfig.runner?.type, machine: requestedMachine });
-			foregroundMachine = resolveMachinePlacement({ machine: requestedMachine, cwd: ctx.cwd, stepCwd: params.machineCwd }).machine;
+			foregroundMachine = resolveMachinePlacement({ machine: requestedMachine, cwd: ctx.cwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } }).machine;
 		}
 		catch (error) { return toExecutionErrorResult(params, error instanceof Error ? error : new Error(String(error)), data.contextPolicy.contextSummary); }
 	}
@@ -4981,8 +5011,11 @@ function workflowRunningChildrenSummary(children: WorkflowScriptChildResult[]): 
 
 function workflowResultChildren(children: WorkflowScriptChildResult[], status: AsyncStatus, includeFailureFields: boolean) {
 	return withWorkflowRevivals(DIRS.async, status.runId, children).map((child) => {
-		const sessionName = status.steps?.find((step) => step.workflowKey === child.key)?.sessionName;
-		return { workflowKey: child.key, ...(child.agent ? { agent: child.agent } : {}), ...(child.runId ? { runId: child.runId } : {}), ...(child.revival ? { revival: formatWorkflowKeyRevival(child.revival) } : {}), ...(sessionName ? { sessionName } : {}), ...workflowChildAccountingFields(child), output: child.output, outputState: child.output.trim() || child.structuredOutput !== undefined ? "present" : "absent", structuredOutput: child.structuredOutput, ...(child.state === "running" ? { state: "running" } : { success: child.ok }), ...(!child.ok && child.error ? { error: child.error } : {}), ...(child.asyncDir ? { asyncDir: child.asyncDir } : {}), ...(child.outputReference ? { outputReference: child.outputReference } : {}), ...(includeFailureFields && child.terminalOutcome ? { terminalOutcome: child.terminalOutcome } : {}), ...(child.outputPathMapping ? { outputPathMapping: child.outputPathMapping } : {}), ...(child.stopped ? { stopped: true } : {}), ...(child.interrupted ? { interrupted: true } : {}), ...(includeFailureFields && child.detached && status.state !== "complete" ? { detached: true } : {}), ...(child.outputArtifactPath || child.outputReference ? { artifactPaths: { outputPath: child.outputArtifactPath ?? child.outputReference } } : {}) };
+		const step = status.steps?.find((candidate) => candidate.workflowKey === child.key);
+		const sessionName = step?.sessionName;
+		// A child stopped because its workflow ended has no result of its own yet; its launch recorded the run id.
+		const runId = child.runId ?? step?.runId;
+		return { workflowKey: child.key, ...(child.agent ? { agent: child.agent } : {}), ...(runId ? { runId } : {}), ...(child.revival ? { revival: formatWorkflowKeyRevival(child.revival) } : {}), ...(sessionName ? { sessionName } : {}), ...workflowChildAccountingFields(child), output: child.output, outputState: child.output.trim() || child.structuredOutput !== undefined ? "present" : "absent", structuredOutput: child.structuredOutput, ...(child.state === "running" ? { state: "running" } : { success: child.ok }), ...(!child.ok && child.error ? { error: child.error } : {}), ...(child.asyncDir ? { asyncDir: child.asyncDir } : {}), ...(child.outputReference ? { outputReference: child.outputReference } : {}), ...(includeFailureFields && child.terminalOutcome ? { terminalOutcome: child.terminalOutcome } : {}), ...(child.outputPathMapping ? { outputPathMapping: child.outputPathMapping } : {}), ...(child.stopped ? { stopped: true } : {}), ...(child.interrupted ? { interrupted: true } : {}), ...(includeFailureFields && child.detached && status.state !== "complete" ? { detached: true } : {}), ...(child.outputArtifactPath || child.outputReference ? { artifactPaths: { outputPath: child.outputArtifactPath ?? child.outputReference } } : {}) };
 	});
 }
 
@@ -6543,7 +6576,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								// A successful child of a running workflow needs no decision: status and the workflow's final notice carry it.
 								// One model-visible message per child grows the parent's context, and a burst of them moves the cache
 								// breakpoint past the provider's lookback, so the next request misses the cache (#3392).
-								if (notification.outcome !== "completed" || !notification.workflowRunning) {
+								// A child stopped because its workflow ended is listed in the workflow's final notice, so a second message only repeats it.
+								const stoppedByWorkflowEnd = notification.outcome === "stopped" && !notification.workflowRunning;
+								if ((notification.outcome !== "completed" || !notification.workflowRunning) && !stoppedByWorkflowEnd) {
 									try {
 										const triggerTurn = scheduledCompletionTriggersTurn(requestParams.scheduleOrigin, notification.outcome);
 										const content = formatIncrementalChildCompletion(notification);
@@ -7683,6 +7718,18 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
+				}
+				if (resolved?.kind === "async" || resolved?.kind === "foreground") {
+					// A foreground run is live while its control exists or a remembered child is still running.
+					const foregroundLive = resolved.kind === "foreground" && (deps.state.foregroundControls.has(resolved.id)
+						|| (deps.state.foregroundRuns?.get(resolved.id)?.children.some((child) => child.status === "running" || child.status === "detached") ?? false));
+					const placed = await dismissPlacedRunPane(deps.state, resolved.id, resolved.kind === "async" ? resolved.location.asyncDir : null, { running: foregroundLive });
+					if (placed) return placed;
+					// A finished child with no pane (it ran in the background or in-process) has nothing to close.
+					const asyncStatus = resolved.kind === "async" && resolved.location.asyncDir ? readStatus(resolved.location.asyncDir) : null;
+					const finishedWithoutPane = resolved.kind === "foreground" ? !foregroundLive : asyncStatus !== null && asyncStatus.mode !== "workflow" && asyncStatus.state !== "running" && asyncStatus.state !== "queued";
+					const resumeHint = stoppedRun(asyncStatus) ? "" : ` It stays resumable: subagent({action:"resume", id:"${resolved.id}", message}).`;
+					if (finishedWithoutPane) return { content: [{ type: "text", text: `Run '${resolved.id}' has no open pane to close, so there is nothing to dismiss.${resumeHint}` }], details: { mode: "management", results: [] } };
 				}
 				if (resolved?.kind !== "async") {
 					return { content: [{ type: "text", text: `Run '${targetRunId}' is not a recovered workflow.` }], isError: true, details: { mode: "management", results: [] } };
